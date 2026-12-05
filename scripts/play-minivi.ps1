@@ -185,6 +185,14 @@ if ($Amd) {
     }
 }
 
+# Worker pools for 16 / 24+ logical CPUs (as play-framegen.ps1 and `MiniVI play`). MINIVI_NO_TUNE=1: leave them out.
+$cpus = [Environment]::ProcessorCount
+if ($env:MINIVI_NO_TUNE -ne '1' -and $cpus -ge 16) {
+    $settings.VICTORY_THIN_THREADS = '12'
+    $settings.VICTORY_UNDER_THREADS = '8'
+    $settings.VICTORY_LAND_THREADS = if ($cpus -ge 24) { '8' } else { '6' }
+    if ($cpus -ge 24) { $settings.VICTORY_PIPELINE_WORKERS = '12' }
+}
 if ($SkipBink) { $settings.VICTORY_SKIP_BINK = '1' }
 if ($Adapter) { $settings.VICTORY_ADAPTER = $Adapter }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
