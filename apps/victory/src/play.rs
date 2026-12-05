@@ -308,6 +308,40 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 /// 8 GiB VRAM headroom guards so 1440p / Series X / RT stay within budget.
 const LOW_VRAM_THRESHOLD_MB: u64 = 9216;
 
+/// Worker pools sized for the host's logical processors (AnyXboxX's, measured on
+/// an RTX 4070 SUPER: heavy scenes +22-29 % at 24+): what `scripts\play-framegen.ps1`
+/// sets, here for every start. Fewer than 16: the layer's own defaults.
+/// `MINIVI_NO_TUNE=1` leaves them out; a value the menu or `--set` gave wins.
+fn thread_tuning(cpus: usize) -> &'static [(&'static str, &'static str)] {
+    match cpus {
+        24.. => &[
+            ("VICTORY_THIN_THREADS", "12"),
+            ("VICTORY_UNDER_THREADS", "8"),
+            ("VICTORY_LAND_THREADS", "8"),
+            // The 2/3-of-processors default is held to 8 on <= 32 GiB hosts.
+            ("VICTORY_PIPELINE_WORKERS", "12"),
+        ],
+        16..=23 => &[
+            ("VICTORY_THIN_THREADS", "12"),
+            ("VICTORY_UNDER_THREADS", "8"),
+            ("VICTORY_LAND_THREADS", "6"),
+        ],
+        _ => &[],
+    }
+}
+
+/// Puts [`thread_tuning`] into `s` where nothing set those switches yet.
+fn tune_threads(s: &mut BTreeMap<String, String>, cpus: usize) -> Vec<String> {
+    let mut added = Vec::new();
+    for (k, v) in thread_tuning(cpus) {
+        if !s.contains_key(*k) {
+            s.insert((*k).to_owned(), (*v).to_owned());
+            added.push(format!("{k}={v}"));
+        }
+    }
+    added
+}
+
 /// The settings of a start and whether it is the Series S profile: the
 /// options, what the menu saved over them (`menu`), `--set` over both.
 /// `streamline`: the folder with NVIDIA's files, if there is one.
@@ -1055,6 +1089,13 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let streamline = streamline_dir(&here);
     let vram_mb = victory_hle::streamline::adapter_vram_mb();
     let (mut s, series_s) = settings_with_vram(o, &menu, streamline.as_deref(), vram_mb);
+    if std::env::var_os("MINIVI_NO_TUNE").is_none_or(|v| v != "1") {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let added = tune_threads(&mut s, cpus);
+        if !added.is_empty() {
+            println!("tuning for {cpus} logical CPUs: {}", added.join(" "));
+        }
+    }
     // Mouse and keyboard (F1, MOUSE AND KEYBOARD): write default `bindings.ini` beside the
     // settings on first use; a `VICTORY_MNK_BINDINGS` already set (--set) names another file.
     if s.get("VICTORY_MNK").is_some_and(|v| v == "1") && !s.contains_key("VICTORY_MNK_BINDINGS") {
@@ -1399,6 +1440,29 @@ mod tests {
         assert_eq!(stamp(0), "19700101-000000");
         assert_eq!(stamp(1_795_753_200), "20261127-042000");
         assert_eq!(stamp(951_782_400), "20000229-000000");
+    }
+
+    #[test]
+    fn thread_tuning_scales_with_cpus_and_keeps_overrides() {
+        let mut few = BTreeMap::new();
+        assert!(tune_threads(&mut few, 12).is_empty());
+        assert!(few.is_empty());
+
+        let mut mid = BTreeMap::new();
+        tune_threads(&mut mid, 16);
+        assert_eq!(mid.get("VICTORY_LAND_THREADS").map(String::as_str), Some("6"));
+        assert_eq!(mid.get("VICTORY_PIPELINE_WORKERS"), None);
+
+        let mut o = options();
+        o.more = vec!["VICTORY_THIN_THREADS=4".to_owned()];
+        let (mut s, _) = settings_with_vram(&o, &[], Some(Path::new("x")), Some(7949));
+        let added = tune_threads(&mut s, 28);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!(get("VICTORY_THIN_THREADS"), Some("4"));
+        assert_eq!(get("VICTORY_UNDER_THREADS"), Some("8"));
+        assert_eq!(get("VICTORY_LAND_THREADS"), Some("8"));
+        assert_eq!(get("VICTORY_PIPELINE_WORKERS"), Some("12"));
+        assert!(!added.iter().any(|a| a.starts_with("VICTORY_THIN_THREADS")));
     }
 
     #[test]
