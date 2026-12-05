@@ -318,8 +318,6 @@ fn thread_tuning(cpus: usize) -> &'static [(&'static str, &'static str)] {
             ("VICTORY_THIN_THREADS", "12"),
             ("VICTORY_UNDER_THREADS", "8"),
             ("VICTORY_LAND_THREADS", "8"),
-            // The 2/3-of-processors default is held to 8 on <= 32 GiB hosts.
-            ("VICTORY_PIPELINE_WORKERS", "12"),
         ],
         16..=23 => &[
             ("VICTORY_THIN_THREADS", "12"),
@@ -1461,7 +1459,8 @@ mod tests {
         assert_eq!(get("VICTORY_THIN_THREADS"), Some("4"));
         assert_eq!(get("VICTORY_UNDER_THREADS"), Some("8"));
         assert_eq!(get("VICTORY_LAND_THREADS"), Some("8"));
-        assert_eq!(get("VICTORY_PIPELINE_WORKERS"), Some("12"));
+        // Shader-compile workers keep the layer's own RAM-aware default.
+        assert_eq!(get("VICTORY_PIPELINE_WORKERS"), None);
         assert!(!added.iter().any(|a| a.starts_with("VICTORY_THIN_THREADS")));
     }
 
