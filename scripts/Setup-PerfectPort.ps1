@@ -2,7 +2,7 @@
 # Tuned for: RTX 5060 8 GB, 32 GB RAM, 1440p 165 Hz. Safe to re-run.
 $ErrorActionPreference = 'Stop'
 # Run with: irm https://raw.githubusercontent.com/oofer2222/MiniVI-5060/perfect-port/scripts/Setup-PerfectPort.ps1 | iex
-$here = Join-Path $HOME 'MiniVI-5060'   # existing clone (has git history + earlier build)
+# Fresh clone in C:\MiniXS (outside the user profile, so Controlled Folder Access does not block git/cargo)
 $log  = Join-Path $HOME 'MiniXS-setup.log'
 Start-Transcript -Path $log -Force | Out-Null
 function Step($t) { Write-Host "`n=== $t ===" -ForegroundColor Cyan }
@@ -29,13 +29,14 @@ try {
   } else { Write-Host "dxc: $env:DXC" }
 
   Step 'Getting the perfect-port branch'
-  $wt = Join-Path $HOME 'MiniXS'
-  git -C $here fetch https://github.com/oofer2222/MiniVI-5060.git perfect-port:refs/remotes/fork/perfect-port --force
+  $wt = 'C:\MiniXS'
   if (-not (Test-Path (Join-Path $wt '.git'))) {
-    git -C $here worktree add -B perfect-port $wt fork/perfect-port
+    git clone --branch perfect-port https://github.com/oofer2222/MiniVI-5060.git $wt
   } else {
-    git -C $wt checkout -B perfect-port fork/perfect-port
+    git -C $wt fetch origin perfect-port
+    git -C $wt checkout -B perfect-port origin/perfect-port
   }
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $wt 'Cargo.toml'))) { throw "git could not get the branch into $wt" }
   git -C $wt log --oneline -4
 
   Step 'Building MiniXS.exe (first build ~10-20 min)'
