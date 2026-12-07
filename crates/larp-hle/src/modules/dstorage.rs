@@ -240,9 +240,22 @@ fn staging_override() -> Option<u64> {
     })
 }
 
+/// The staging size when `LARP_DSTORAGE_STAGING_MB` is unset: what the title
+/// asked for, raised to 64 MiB on hosts with more than 24 GiB of RAM
+/// (`total_ram_gib` rounds down, so a 32 GiB host reads 31) so bursts of
+/// texture requests while moving through the world wait less for staging
+/// space; never lowered.
+fn staging_default_for(ram_gib: Option<u64>, requested: u64) -> u64 {
+    const LARGE_RAM_STAGING: u64 = 64 << 20;
+    match ram_gib {
+        Some(gb) if gb > 24 => requested.max(LARGE_RAM_STAGING),
+        _ => requested,
+    }
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = staging_override().unwrap_or_else(|| u64::from(size));
+    let effective = staging_override().unwrap_or_else(|| staging_default_for(total_ram_gib(), u64::from(size)));
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
@@ -1649,6 +1662,16 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(None, 12), 6);
         assert_eq!(dstorage_workers_for(Some(32), 4), 2);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
+    }
+
+    #[test]
+    fn staging_default_raises_on_large_ram_only() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(staging_default_for(Some(15), 32 * MIB), 32 * MIB);
+        assert_eq!(staging_default_for(Some(24), 32 * MIB), 32 * MIB);
+        assert_eq!(staging_default_for(Some(31), 32 * MIB), 64 * MIB);
+        assert_eq!(staging_default_for(Some(63), 128 * MIB), 128 * MIB);
+        assert_eq!(staging_default_for(None, 32 * MIB), 32 * MIB);
     }
 
     fn test_lanes(staging: u64) -> Lanes {
