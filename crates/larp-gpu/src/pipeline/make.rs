@@ -376,6 +376,35 @@ static RELEASED: AtomicU64 = AtomicU64::new(0);
 /// Maximum previously-used graphics/quad host PSOs kept resident during menu
 /// warmup (bounded to prevent RAM bloat across tens of thousands of unused PSOs).
 const USED_RESIDENT_CAP: u64 = 5120;
+/// [`USED_RESIDENT_CAP`] on hosts with more than 24 GiB of RAM: a world's entry
+/// alone asks for some 1,450 pipelines and larp-amd's drawn list keeps 6,000,
+/// so 5,120 runs out on long sessions and the rest are made again from their
+/// blobs on the title's thread (the hitches at scene cuts and new areas).
+const USED_RESIDENT_CAP_LARGE_RAM: u64 = 12288;
+
+/// How many previously-used pipelines stay resident: `LARP_USED_RESIDENT_CAP=<n>`
+/// (256..=65536), else by total RAM ([`USED_RESIDENT_CAP`] up to 24 GiB,
+/// [`USED_RESIDENT_CAP_LARGE_RAM`] above). The free-RAM floor
+/// ([`USED_MIN_AVAILABLE_RAM`]) still applies to every slot.
+fn used_resident_cap_for(total_ram: Option<u64>, explicit: Option<&str>) -> u64 {
+    if let Some(n) = explicit.and_then(|s| s.trim().parse::<u64>().ok()) {
+        return n.clamp(256, 65536);
+    }
+    match total_ram {
+        Some(bytes) if bytes > 24 << 30 => USED_RESIDENT_CAP_LARGE_RAM,
+        _ => USED_RESIDENT_CAP,
+    }
+}
+
+fn used_resident_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let env = std::env::var("LARP_USED_RESIDENT_CAP").ok();
+        let cap = used_resident_cap_for(crate::host::total_physical_ram(), env.as_deref());
+        tracing::info!(cap, "pipelines: previously used ones kept resident up to");
+        cap
+    })
+}
 /// Minimum available physical RAM (2 GiB) required before keeping extra
 /// previously-used graphics PSOs resident during warmup.
 const USED_MIN_AVAILABLE_RAM: u64 = 2 << 30;
@@ -420,7 +449,7 @@ fn can_keep_used_resident_with(kept: u64, cap: u64, available_ram: Option<u64>) 
 fn can_keep_used_resident() -> bool {
     can_keep_used_resident_with(
         KEPT_USED_RESIDENT.load(Ordering::Relaxed),
-        USED_RESIDENT_CAP,
+        used_resident_cap(),
         crate::host::available_physical_ram(),
     )
 }
@@ -444,7 +473,7 @@ fn reserve_used_resident_with(counter: &AtomicU64, cap: u64, available_ram: Opti
 fn reserve_used_resident_slot() -> bool {
     reserve_used_resident_with(
         &KEPT_USED_RESIDENT,
-        USED_RESIDENT_CAP,
+        used_resident_cap(),
         crate::host::available_physical_ram(),
     )
 }
@@ -2079,6 +2108,19 @@ fn in_world_worker_cap(logical: usize) -> usize {
     (logical / 8).clamp(1, 2)
 }
 
+/// [`in_world_worker_cap`] for this host: `LARP_INWORLD_THREADS=<1..8>` wins;
+/// else 3 on hosts with 16+ logical CPUs and more than 24 GiB of RAM (a pipeline
+/// a draw waits for in the world is made sooner, and the workers stay at the
+/// lowest priority, so the render and present threads keep their cores), else
+/// the plain cap.
+fn in_world_cap_for(logical: usize, total_ram: Option<u64>, explicit: Option<&str>) -> usize {
+    if let Some(n) = explicit.and_then(|s| s.trim().parse::<usize>().ok()) {
+        return n.clamp(1, 8);
+    }
+    let large = logical >= 16 && total_ram.is_some_and(|bytes| bytes > 24 << 30);
+    if large { 3 } else { in_world_worker_cap(logical) }
+}
+
 fn worker_count() -> (usize, usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
@@ -2087,7 +2129,12 @@ fn worker_count() -> (usize, usize, usize) {
         .or_else(|| std::env::var("LARP_PRELOAD_CPU").ok().filter(|s| !s.trim().is_empty()));
     let total_phys = crate::host::total_physical_ram();
     let (in_play, extra) = worker_counts(logical, total_phys, env_val.as_deref());
-    let in_world_cap = if env_val.is_some() { in_play } else { in_world_worker_cap(logical) };
+    let in_world_env = std::env::var("LARP_INWORLD_THREADS").ok();
+    let in_world_cap = if in_world_env.is_none() && env_val.is_some() {
+        in_play
+    } else {
+        in_world_cap_for(logical, total_phys, in_world_env.as_deref()).min(in_play.max(1))
+    };
     tracing::info!(
         workers = in_play,
         menu_extra = extra,
@@ -2408,6 +2455,30 @@ mod tests {
         assert_eq!(in_world_worker_cap(16), 2);
         assert_eq!(in_world_worker_cap(32), 2);
         assert_eq!(in_world_worker_cap(64), 2);
+    }
+
+    #[test]
+    fn in_world_cap_scales_on_large_hosts_and_honours_override() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(in_world_cap_for(20, Some(31 * GIB), None), 3);
+        assert_eq!(in_world_cap_for(16, Some(31 * GIB), None), 3);
+        assert_eq!(in_world_cap_for(12, Some(31 * GIB), None), 1);
+        assert_eq!(in_world_cap_for(20, Some(15 * GIB), None), 2);
+        assert_eq!(in_world_cap_for(20, None, None), 2);
+        assert_eq!(in_world_cap_for(20, Some(31 * GIB), Some("5")), 5);
+        assert_eq!(in_world_cap_for(4, None, Some("99")), 8);
+        assert_eq!(in_world_cap_for(4, None, Some("x")), 1);
+    }
+
+    #[test]
+    fn used_resident_cap_scales_with_ram_and_honours_override() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(used_resident_cap_for(Some(15 * GIB), None), USED_RESIDENT_CAP);
+        assert_eq!(used_resident_cap_for(Some(24 * GIB), None), USED_RESIDENT_CAP);
+        assert_eq!(used_resident_cap_for(Some(31 * GIB), None), USED_RESIDENT_CAP_LARGE_RAM);
+        assert_eq!(used_resident_cap_for(None, None), USED_RESIDENT_CAP);
+        assert_eq!(used_resident_cap_for(Some(31 * GIB), Some("8000")), 8000);
+        assert_eq!(used_resident_cap_for(None, Some("1")), 256);
     }
 
     #[test]
